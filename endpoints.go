@@ -18,6 +18,8 @@ type Endpoints struct {
 	GetEndpoint    endpoint.Endpoint
 	TagsEndpoint   endpoint.Endpoint
 	HealthEndpoint endpoint.Endpoint
+	ReserveEndpoint endpoint.Endpoint
+	ReleaseEndpoint endpoint.Endpoint
 }
 
 // MakeEndpoints returns an Endpoints structure, where each endpoint is
@@ -29,7 +31,46 @@ func MakeEndpoints(s Service, tracer stdopentracing.Tracer) Endpoints {
 		GetEndpoint:    opentracing.TraceServer(tracer, "GET /catalogue/{id}")(MakeGetEndpoint(s)),
 		TagsEndpoint:   opentracing.TraceServer(tracer, "GET /tags")(MakeTagsEndpoint(s)),
 		HealthEndpoint: opentracing.TraceServer(tracer, "GET /health")(MakeHealthEndpoint(s)),
+		ReserveEndpoint: opentracing.TraceServer(tracer, "POST /stock/reserve")(MakeReserveEndpoint(s)),
+		ReleaseEndpoint: opentracing.TraceServer(tracer, "POST /stock/release")(MakeReleaseEndpoint(s)),
 	}
+}
+
+// MakeReserveEndpoint returns an endpoint via the given service. Business outcomes (out of stock, invalid
+// request, unknown sock) travel in the response, not as an error, so they don't trip the circuit breaker;
+// encodeStockResponse turns them into status codes.
+func MakeReserveEndpoint(s Service) endpoint.Endpoint {
+	return func(ctx context.Context, request interface{}) (response interface{}, err error) {
+		req := request.(stockRequest)
+		shortages, err := s.Reserve(req.ReservationID, req.Items)
+		if err == ErrDBConnection {
+			return nil, err
+		}
+		return stockResponse{Shortages: shortages, Err: err}, nil
+	}
+}
+
+// MakeReleaseEndpoint returns an endpoint via the given service.
+func MakeReleaseEndpoint(s Service) endpoint.Endpoint {
+	return func(ctx context.Context, request interface{}) (response interface{}, err error) {
+		req := request.(stockRequest)
+		err = s.Release(req.ReservationID, req.Items)
+		if err == ErrDBConnection {
+			return nil, err
+		}
+		return stockResponse{Err: err}, nil
+	}
+}
+
+type stockRequest struct {
+	// ReservationID makes reserve/release idempotent and exact (see stock.go); empty for legacy calls.
+	ReservationID string      `json:"reservationId"`
+	Items         []StockItem `json:"items"`
+}
+
+type stockResponse struct {
+	Shortages []Shortage
+	Err       error
 }
 
 // MakeListEndpoint returns an endpoint via the given service.

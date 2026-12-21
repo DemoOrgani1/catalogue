@@ -89,8 +89,71 @@ func MakeHTTPHandler(ctx context.Context, e Endpoints, imagePath string, logger 
 		encodeHealthResponse,
 		append(options, httptransport.ServerBefore(opentracing.FromHTTPRequest(tracer, "GET /health", logger)))...,
 	))
+	// POST /stock/reserve  Reserve (internal: used by orders; the front-end only proxies GET /catalogue*)
+	// POST /stock/release  Release
+	r.Methods("POST").Path("/stock/reserve").Handler(httptransport.NewServer(
+		ctx,
+		circuitbreaker.Gobreaker(gobreaker.NewCircuitBreaker(gobreaker.Settings{
+			Name:    "Reserve",
+			Timeout: 30 * time.Second,
+		}))(e.ReserveEndpoint),
+		decodeStockRequest,
+		encodeStockResponse,
+		append(options, httptransport.ServerBefore(opentracing.FromHTTPRequest(tracer, "POST /stock/reserve", logger)))...,
+	))
+	r.Methods("POST").Path("/stock/release").Handler(httptransport.NewServer(
+		ctx,
+		circuitbreaker.Gobreaker(gobreaker.NewCircuitBreaker(gobreaker.Settings{
+			Name:    "Release",
+			Timeout: 30 * time.Second,
+		}))(e.ReleaseEndpoint),
+		decodeStockRequest,
+		encodeStockResponse,
+		append(options, httptransport.ServerBefore(opentracing.FromHTTPRequest(tracer, "POST /stock/release", logger)))...,
+	))
 	r.Handle("/metrics", promhttp.Handler())
 	return r
+}
+
+// decodeStockRequest reads {"items":[{"id":..,"quantity":..}]}. A body that isn't valid JSON decodes to an
+// empty request, which the service rejects as invalid (400) rather than surfacing as a 500.
+func decodeStockRequest(_ context.Context, r *http.Request) (interface{}, error) {
+	var req stockRequest
+	body := http.MaxBytesReader(nil, r.Body, 64*1024)
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		return stockRequest{}, nil
+	}
+	return req, nil
+}
+
+// encodeStockResponse maps the outcome to a status: 200 ok, 409 out of stock (with the shortages),
+// 400 invalid request, 404 unknown sock.
+func encodeStockResponse(ctx context.Context, w http.ResponseWriter, response interface{}) error {
+	resp := response.(stockResponse)
+	code := http.StatusOK
+	switch resp.Err {
+	case nil:
+		return encodeResponse(ctx, w, map[string]interface{}{"status": "ok"})
+	case ErrOutOfStock:
+		code = http.StatusConflict
+	case ErrInvalidStockRequest:
+		code = http.StatusBadRequest
+	case ErrNotFound:
+		code = http.StatusNotFound
+	default:
+		code = http.StatusInternalServerError
+	}
+	body := map[string]interface{}{
+		"error":       resp.Err.Error(),
+		"status_code": code,
+		"status_text": http.StatusText(code),
+	}
+	if resp.Shortages != nil {
+		body["items"] = resp.Shortages
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	return json.NewEncoder(w).Encode(body)
 }
 
 func encodeError(_ context.Context, err error, w http.ResponseWriter) {
