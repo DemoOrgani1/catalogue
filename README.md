@@ -61,6 +61,31 @@ To run it use:
 ### Use the service endpoints
 `curl http://localhost:8080/catalogue`
 
+### Stock (internal, used by orders)
+The `count` of each sock is its stock. Orders reserve stock when an order is placed and release it when the
+order fails or is cancelled. Both calls are all-or-nothing (one transaction) and quantities for the same sock
+are added together. These endpoints are not proxied by the front-end.
+
+```
+curl -XPOST http://localhost:8080/stock/reserve -d '{"items":[{"id":"03fef6ac-1896-4ce8-bd69-b798f85c6e0b","quantity":1}]}'
+# 200 {"status":"ok"}
+# 409 {"error":"out of stock","items":[{"id":...,"name":"Holy","requested":2,"available":1}],...}  nothing reserved
+# 400 invalid request (empty, missing id, quantity < 1)   404 unknown sock
+curl -XPOST http://localhost:8080/stock/release -d '{"items":[{"id":"03fef6ac-1896-4ce8-bd69-b798f85c6e0b","quantity":1}]}'
+```
+
+Orders send a `reservationId` (1–64 letters, digits or `-`) with both calls, which makes them safe to retry:
+
+```
+curl -XPOST http://localhost:8080/stock/reserve -d '{"reservationId":"6b29…","items":[{"id":"03fef6ac-1896-4ce8-bd69-b798f85c6e0b","quantity":1}]}'
+# reserving an id that was already reserved: 200, stock is not taken again
+curl -XPOST http://localhost:8080/stock/release -d '{"reservationId":"6b29…"}'
+# puts back exactly what that reservation took, once; an unknown or already released id: 200, nothing changes
+```
+
+Keyed reservations are kept in the `stock_reservation` table (created automatically on first use), in the same
+transaction as the stock change. Calls without a `reservationId` keep the item-based behaviour above.
+
 ### Push the service to Docker Container Registry
 `GROUP=weaveworksdemos COMMIT=test ./scripts/push.sh`
 

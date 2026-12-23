@@ -76,6 +76,46 @@ func (mw loggingMiddleware) Tags() (tags []string, err error) {
 	return mw.next.Tags()
 }
 
+func (mw loggingMiddleware) Reserve(reservationID string, items []StockItem) (shortages []Shortage, err error) {
+	defer func(begin time.Time) {
+		mw.logger.Log(
+			"method", "Reserve",
+			"reservation", reservationID,
+			"lines", len(items),
+			"shortages", len(shortages),
+			"err", err,
+			"took", time.Since(begin),
+		)
+	}(time.Now())
+	return mw.next.Reserve(reservationID, items)
+}
+
+func (mw loggingMiddleware) Release(reservationID string, items []StockItem) (err error) {
+	defer func(begin time.Time) {
+		mw.logger.Log(
+			"method", "Release",
+			"reservation", reservationID,
+			"lines", len(items),
+			"err", err,
+			"took", time.Since(begin),
+		)
+	}(time.Now())
+	return mw.next.Release(reservationID, items)
+}
+
+func (mw loggingMiddleware) Restock(restockID string, items []StockItem) (err error) {
+	defer func(begin time.Time) {
+		mw.logger.Log(
+			"method", "Restock",
+			"restock", restockID,
+			"lines", len(items),
+			"err", err,
+			"took", time.Since(begin),
+		)
+	}(time.Now())
+	return mw.next.Restock(restockID, items)
+}
+
 func (mw loggingMiddleware) Health() (health []Health) {
 	defer func(begin time.Time) {
 		mw.logger.Log(

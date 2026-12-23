@@ -129,6 +129,12 @@ func main() {
 	// Endpoint domain.
 	endpoints := catalogue.MakeEndpoints(service, tracer)
 
+	// Internal stock changes (restock of returned socks) need this token when it is set.
+	catalogue.InternalToken = strings.TrimSpace(os.Getenv("INTERNAL_TOKEN"))
+	if catalogue.InternalToken == "" {
+		logger.Log("warning", "INTERNAL_TOKEN is not set: POST /stock/restock is open to anything that can reach catalogue")
+	}
+
 	// HTTP router
 	router := catalogue.MakeHTTPHandler(ctx, endpoints, *images, logger, tracer)
 
