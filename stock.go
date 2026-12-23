@@ -243,6 +243,67 @@ func (s *catalogueService) Release(reservationID string, items []StockItem) erro
 	return nil
 }
 
+const createRestockTable = "CREATE TABLE IF NOT EXISTS stock_restock (" +
+	"id VARCHAR(64) NOT NULL PRIMARY KEY, " +
+	"items TEXT NOT NULL, " +
+	"created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+
+func (s *catalogueService) ensureRestockTable() error {
+	s.restockSchema.mu.Lock()
+	defer s.restockSchema.mu.Unlock()
+	if s.restockSchema.ready {
+		return nil
+	}
+	if _, err := s.db.Exec(createRestockTable); err != nil {
+		s.logger.Log("database error", err)
+		return ErrDBConnection
+	}
+	s.restockSchema.ready = true
+	return nil
+}
+
+// Restock puts returned socks back into stock (part of a delivered order coming back), once per restockID:
+// the id is recorded in stock_restock in the same transaction as the stock change, so a retry after a timeout
+// restocks nothing more. A sock removed from the catalogue since is skipped, as in Release.
+func (s *catalogueService) Restock(restockID string, items []StockItem) error {
+	if !reservationIDPattern.MatchString(restockID) {
+		return ErrInvalidStockRequest
+	}
+	merged, err := mergeItems(items)
+	if err != nil {
+		return err
+	}
+	if err := s.ensureRestockTable(); err != nil {
+		return err
+	}
+	tx, err := s.db.Beginx()
+	if err != nil {
+		s.logger.Log("database error", err)
+		return ErrDBConnection
+	}
+	stored, _ := json.Marshal(merged)
+	if _, err := tx.Exec("INSERT INTO stock_restock (id, items) VALUES (?, ?)", restockID, string(stored)); err != nil {
+		tx.Rollback()
+		if mysqlErr, ok := err.(*mysql.MySQLError); ok && mysqlErr.Number == mysqlDuplicateEntry {
+			return nil // already restocked: idempotent success
+		}
+		s.logger.Log("database error", err)
+		return ErrDBConnection
+	}
+	for _, item := range merged {
+		if _, err := tx.Exec("UPDATE sock SET count = count + ? WHERE sock_id = ?", item.Quantity, item.ID); err != nil {
+			tx.Rollback()
+			s.logger.Log("database error", err)
+			return ErrDBConnection
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		s.logger.Log("database error", err)
+		return ErrDBConnection
+	}
+	return nil
+}
+
 // releaseItems is the legacy, item-based release for orders placed before reservation ids existed.
 func (s *catalogueService) releaseItems(items []StockItem) error {
 	merged, err := mergeItems(items)

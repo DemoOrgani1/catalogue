@@ -22,6 +22,7 @@ type Service interface {
 	Health() []Health                                                        // GET /health
 	Reserve(reservationID string, items []StockItem) ([]Shortage, error)     // POST /stock/reserve
 	Release(reservationID string, items []StockItem) error                   // POST /stock/release
+	Restock(restockID string, items []StockItem) error                       // POST /stock/restock
 }
 
 // Middleware decorates a Service.
@@ -69,6 +70,8 @@ type catalogueService struct {
 	db     *sqlx.DB
 	logger log.Logger
 	schema schemaOnce
+	// restockSchema creates stock_restock (returned items put back, once per id) on first use.
+	restockSchema schemaOnce
 }
 
 func (s *catalogueService) List(tags []string, order string, pageNum, pageSize int) ([]Sock, error) {

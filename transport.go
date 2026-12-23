@@ -4,6 +4,7 @@ package catalogue
 // In our case we just use a REST-y HTTP transport.
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -111,8 +112,46 @@ func MakeHTTPHandler(ctx context.Context, e Endpoints, imagePath string, logger 
 		encodeStockResponse,
 		append(options, httptransport.ServerBefore(opentracing.FromHTTPRequest(tracer, "POST /stock/release", logger)))...,
 	))
+	// POST /stock/restock  Restock (internal: returned items back into stock, once per restockId). Needs the
+	// internal token (X-Internal-Token) when INTERNAL_TOKEN is set.
+	r.Methods("POST").Path("/stock/restock").Handler(requireInternalToken(httptransport.NewServer(
+		ctx,
+		circuitbreaker.Gobreaker(gobreaker.NewCircuitBreaker(gobreaker.Settings{
+			Name:    "Restock",
+			Timeout: 30 * time.Second,
+		}))(e.RestockEndpoint),
+		decodeStockRequest,
+		encodeStockResponse,
+		append(options, httptransport.ServerBefore(opentracing.FromHTTPRequest(tracer, "POST /stock/restock", logger)))...,
+	)))
 	r.Handle("/metrics", promhttp.Handler())
 	return r
+}
+
+// InternalToken is the shared secret (INTERNAL_TOKEN, set by main) that internal stock changes require in the
+// X-Internal-Token header. Empty: they stay open, as before.
+var InternalToken string
+
+// InternalTokenHeader carries the internal token.
+const InternalTokenHeader = "X-Internal-Token"
+
+// requireInternalToken refuses (401) a request without the internal token when one is configured. The comparison
+// takes the same time whatever the token sent.
+func requireInternalToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if InternalToken != "" &&
+			subtle.ConstantTimeCompare([]byte(r.Header.Get(InternalTokenHeader)), []byte(InternalToken)) != 1 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":       "this needs the internal token",
+				"status_code": http.StatusUnauthorized,
+				"status_text": http.StatusText(http.StatusUnauthorized),
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // decodeStockRequest reads {"items":[{"id":..,"quantity":..}]}. A body that isn't valid JSON decodes to an

@@ -297,6 +297,144 @@ func TestReservationTableIsRetriedWhenTheDatabaseWasDown(t *testing.T) {
 	}
 }
 
+// ---- restock of returned items (once per id) ----
+
+func expectRestockTable(mock sqlmock.Sqlmock) {
+	mock.ExpectExec("CREATE TABLE IF NOT EXISTS stock_restock").WillReturnResult(sqlmock.NewResult(0, 0))
+}
+
+func TestRestockRecordsTheIdWithTheStockChange(t *testing.T) {
+	s, mock, done := newMockService(t)
+	defer done()
+
+	expectRestockTable(mock)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO stock_restock").
+		WithArgs("order-1-R1", `[{"id":"a","quantity":2},{"id":"b","quantity":1}]`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE sock SET count = count \\+ ").WithArgs(int64(2), "a").WillReturnResult(sqlmock.NewResult(0, 1))
+	// A sock removed from the catalogue since is skipped, not an error.
+	mock.ExpectExec("UPDATE sock SET count = count \\+ ").WithArgs(int64(1), "b").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+
+	if err := s.Restock("order-1-R1", []StockItem{{"b", 1}, {"a", 1}, {"a", 1}}); err != nil {
+		t.Fatalf("Restock: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %s", err)
+	}
+}
+
+func TestRestockTwiceRestocksOnce(t *testing.T) {
+	s, mock, done := newMockService(t)
+	defer done()
+
+	expectRestockTable(mock)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO stock_restock").
+		WillReturnError(&mysql.MySQLError{Number: 1062, Message: "Duplicate entry 'order-1-R1' for key 'PRIMARY'"})
+	mock.ExpectRollback()
+
+	if err := s.Restock("order-1-R1", []StockItem{{"a", 1}}); err != nil {
+		t.Fatalf("Restock (retry): want idempotent success, have %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("a repeated restock must not touch stock: %s", err)
+	}
+}
+
+func TestRestockDatabaseErrorRollsBack(t *testing.T) {
+	s, mock, done := newMockService(t)
+	defer done()
+
+	expectRestockTable(mock)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO stock_restock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE sock SET count = count \\+ ").WillReturnError(errors.New("connection reset"))
+	mock.ExpectRollback()
+
+	if err := s.Restock("order-1-R1", []StockItem{{"a", 1}}); err != ErrDBConnection {
+		t.Fatalf("Restock: want ErrDBConnection, have %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("the restock row must be rolled back with the stock: %s", err)
+	}
+}
+
+func TestRestockRejectsInvalidRequestsWithoutTouchingTheDatabase(t *testing.T) {
+	s, mock, done := newMockService(t)
+	defer done()
+
+	for _, id := range []string{"", "has space", "quote'", strings.Repeat("a", 65)} {
+		if err := s.Restock(id, []StockItem{{"a", 1}}); err != ErrInvalidStockRequest {
+			t.Errorf("Restock(%q): want ErrInvalidStockRequest, have %v", id, err)
+		}
+	}
+	for _, items := range [][]StockItem{nil, {}, {{"a", 0}}, {{"", 1}}} {
+		if err := s.Restock("order-1-R1", items); err != ErrInvalidStockRequest {
+			t.Errorf("Restock(%v): want ErrInvalidStockRequest, have %v", items, err)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("the database must not be used for invalid requests: %s", err)
+	}
+}
+
+func TestRestockHTTP(t *testing.T) {
+	fake := &fakeStockService{}
+	rec, _ := post(t, fake, "/stock/restock", `{"restockId":"order-1-R1","items":[{"id":"holy","quantity":1}]}`)
+	if rec.Code != http.StatusOK {
+		t.Errorf("restock: want 200, have %d", rec.Code)
+	}
+	if fake.gotID != "order-1-R1" || !reflect.DeepEqual(fake.got, []StockItem{{"holy", 1}}) {
+		t.Errorf("restock: request not decoded, service got %q %v", fake.gotID, fake.got)
+	}
+	rec, _ = post(t, &fakeStockService{err: ErrInvalidStockRequest}, "/stock/restock", `{}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("restock invalid: want 400, have %d", rec.Code)
+	}
+}
+
+func TestRestockNeedsTheInternalTokenWhenSet(t *testing.T) {
+	InternalToken = "s3cret"
+	defer func() { InternalToken = "" }()
+	body := `{"restockId":"order-1-R1","items":[{"id":"holy","quantity":1}]}`
+	tracer := stdopentracing.NoopTracer{}
+
+	for _, token := range []string{"", "wrong", "s3cret ", "S3CRET"} {
+		fake := &fakeStockService{}
+		handler := MakeHTTPHandler(context.Background(), MakeEndpoints(fake, tracer), "./images/", log.NewNopLogger(), tracer)
+		req, _ := http.NewRequest("POST", "/stock/restock", strings.NewReader(body))
+		if token != "" {
+			req.Header.Set(InternalTokenHeader, token)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("token %q: want 401, have %d", token, rec.Code)
+		}
+		if fake.got != nil {
+			t.Errorf("token %q: the service must not be called, got %v", token, fake.got)
+		}
+	}
+
+	fake := &fakeStockService{}
+	handler := MakeHTTPHandler(context.Background(), MakeEndpoints(fake, tracer), "./images/", log.NewNopLogger(), tracer)
+	req, _ := http.NewRequest("POST", "/stock/restock", strings.NewReader(body))
+	req.Header.Set(InternalTokenHeader, "s3cret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || fake.gotID != "order-1-R1" {
+		t.Errorf("right token: want 200 and the restock made, have %d %q", rec.Code, fake.gotID)
+	}
+
+	// Reserve and release are unchanged (only orders calls them).
+	rec, _ = post(t, &fakeStockService{}, "/stock/release", `{"reservationId":"order-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Errorf("release without a token: want 200, have %d", rec.Code)
+	}
+}
+
 // ---- HTTP transport ----
 
 // fakeStockService answers Reserve/Release with fixed results; the read methods are unused here.
@@ -320,6 +458,11 @@ func (f *fakeStockService) Reserve(id string, items []StockItem) ([]Shortage, er
 	return f.shortages, f.err
 }
 func (f *fakeStockService) Release(id string, items []StockItem) error {
+	f.gotID = id
+	f.got = items
+	return f.err
+}
+func (f *fakeStockService) Restock(id string, items []StockItem) error {
 	f.gotID = id
 	f.got = items
 	return f.err

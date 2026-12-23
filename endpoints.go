@@ -20,6 +20,7 @@ type Endpoints struct {
 	HealthEndpoint endpoint.Endpoint
 	ReserveEndpoint endpoint.Endpoint
 	ReleaseEndpoint endpoint.Endpoint
+	RestockEndpoint endpoint.Endpoint
 }
 
 // MakeEndpoints returns an Endpoints structure, where each endpoint is
@@ -33,6 +34,19 @@ func MakeEndpoints(s Service, tracer stdopentracing.Tracer) Endpoints {
 		HealthEndpoint: opentracing.TraceServer(tracer, "GET /health")(MakeHealthEndpoint(s)),
 		ReserveEndpoint: opentracing.TraceServer(tracer, "POST /stock/reserve")(MakeReserveEndpoint(s)),
 		ReleaseEndpoint: opentracing.TraceServer(tracer, "POST /stock/release")(MakeReleaseEndpoint(s)),
+		RestockEndpoint: opentracing.TraceServer(tracer, "POST /stock/restock")(MakeRestockEndpoint(s)),
+	}
+}
+
+// MakeRestockEndpoint returns an endpoint via the given service: returned items put back, once per restockId.
+func MakeRestockEndpoint(s Service) endpoint.Endpoint {
+	return func(ctx context.Context, request interface{}) (response interface{}, err error) {
+		req := request.(stockRequest)
+		err = s.Restock(req.RestockID, req.Items)
+		if err == ErrDBConnection {
+			return nil, err
+		}
+		return stockResponse{Err: err}, nil
 	}
 }
 
@@ -65,7 +79,9 @@ func MakeReleaseEndpoint(s Service) endpoint.Endpoint {
 type stockRequest struct {
 	// ReservationID makes reserve/release idempotent and exact (see stock.go); empty for legacy calls.
 	ReservationID string      `json:"reservationId"`
-	Items         []StockItem `json:"items"`
+	// RestockID makes a restock of returned items happen at most once (POST /stock/restock only).
+	RestockID string      `json:"restockId"`
+	Items     []StockItem `json:"items"`
 }
 
 type stockResponse struct {

@@ -103,6 +103,19 @@ func (mw loggingMiddleware) Release(reservationID string, items []StockItem) (er
 	return mw.next.Release(reservationID, items)
 }
 
+func (mw loggingMiddleware) Restock(restockID string, items []StockItem) (err error) {
+	defer func(begin time.Time) {
+		mw.logger.Log(
+			"method", "Restock",
+			"restock", restockID,
+			"lines", len(items),
+			"err", err,
+			"took", time.Since(begin),
+		)
+	}(time.Now())
+	return mw.next.Restock(restockID, items)
+}
+
 func (mw loggingMiddleware) Health() (health []Health) {
 	defer func(begin time.Time) {
 		mw.logger.Log(
